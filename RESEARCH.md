@@ -90,7 +90,46 @@ speedup over the full solve at order 4:
 - Merging segments without areas is 80 to 25000 times less accurate at scale 1 and M=8.
 - Limits: poor accuracy at large scale, cost grows with d, no exponent handling (overflows), no error
   estimate. Only synthetic paths, and only d = 3 and 8.
-- Next: choose M from the gap between M and 2M, add exponents, and test on real data.
+- These limits are for the prototype; the next entry removes the last two.
+
+**Idea 4 as a solver: `sk.log_pde_kernel`** (`sigkern/logpde.py`, `sigkern/csrc/logpde.cu`). Adds exponents,
+adaptive resolution, an error estimate and fallback to `sig_kernel`.
+- Placing intervals by arc length (blended with 25 % uniform) is 5-20 times more accurate than even
+  spacing on heavy tails, bursts and jumps, at equal cost. This is the local refinement that pays off:
+  it is decided once per path, so it does not unbalance the GPU.
+- Gaps between resolutions are not a safe error estimate. Fast small loops lose the same at every
+  resolution, so all agree on a wrong value: with them in the data, 22 % of results accepted at tol 1e-3
+  were wrong, with relative errors up to 20.
+- The loss at level 3 of the signature is computable exactly from prefix sums. Adding it back cuts the
+  error 2-4 times on most scale-1 inputs (it slightly hurts at scale 2 and up), and its norm closes the
+  gap above. On inputs not used for tuning (OU, rough noise, chirps, multiscale, lead-lag): 5 of 7013
+  accepted results above tol, the worst by 3.1 times.
+- Speedup over `sig_kernel` at equal tol, scale 1 and d = 3: 7-15x at length 4096 (64 pairs) and 8-34x at
+  16384 (4 pairs) when no pair falls back. Falling back costs about 30 ms at length 4096 even for one
+  pair, which cuts it to 1.4-3x. d = 8: 0.9-2.8x and 2.6-10x.
+- It does not help on Brownian paths at scale 2 (0.6-1.3x), where many or all pairs fall back. Smooth paths
+  at scale 2 still gain 2.4-10x.
+
+**Real data: `log_pde_kernel` only pays off for long paths at small scale.** `experiments/real_data.py`, six UEA
+sets (worm motion, ECG, spectra, accelerometer, EEG), length 640 to 17984, d = 2 to 7, random pairs. s is
+the median largest distance from the start; one factor per set, like a bandwidth. Speedup at tol 1e-2 / 1e-3:
+
+| set | length, d | s = 0.5 | s = 1 | s = 2 |
+|---|---|---|---|---|
+| EigenWorms | 17984, 6 | 7.1 / 1.3 | 0.6 / 0.7 | 0.6 / 0.7 |
+| StandWalkJump | 2500, 4 | 4.4 / 3.1 | 1.3 / 0.8 | 0.7 / 0.8 |
+| EthanolConcentration | 1751, 3 | 2.8 / 2.8 | 2.7 / 2.8 | 2.8 / 0.9 |
+| Cricket | 1197, 6 | 1.2 / 1.2 | 0.6 / 0.6 | 0.9 / 0.9 |
+| SelfRegulationSCP2 | 1152, 7 | 0.6 / 0.5 | 0.3 / 0.3 | 0.4 / 0.4 |
+| AtrialFibrillation | 640, 2 | 0.7 / 0.6 | 0.6 / 0.6 | 0.8 / 0.9 |
+
+- Merely standardised channels have s = 3 to 9, where nearly every pair falls back.
+- The cause at s = 2 and up is the degree-2 approximation itself: on most sets few pairs are within 1e-2 even at 4
+  segments per interval. At s = 1 part of it is the cautious estimate (Cricket at 1e-2: 88 % of pairs are
+  good enough at 16 segments, 55 % are accepted at any resolution).
+- Accuracy held: no result above tol was left unflagged, for either solver.
+- `sig_kernel` did well: it settled pairs where float64 at order 20 on undivided tiles was wrong by a factor
+  of 2 or more. References at large scale therefore need `dyadic=1`.
 
 **Compressing one fixed path: plausible, not built.** The proposal is to reduce a fixed `y` once to a small
 linear model (balanced truncation) and run every other path through it, at a cost linear in length.
@@ -116,7 +155,7 @@ linear model (balanced truncation) and run every other path through it, at a cos
 
 1. Rerun `benchmarks/speed.py` against a pySigLib build that includes PR #113, which may need building
    from source. This shows whether speed or robustness is the weaker side.
-2. Continue idea 4 as listed under *Results*. Idea 1 is dropped.
+2. Decide whether small-scale long paths matter enough to continue idea 4. Idea 1 is dropped.
 
 ## Open questions
 

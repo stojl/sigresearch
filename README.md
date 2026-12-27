@@ -26,8 +26,24 @@ perturbed rounding. The exact kernel is unchanged, so the gap estimates the erro
 `tol` in `comp` are re-solved in `ds`. The estimate is statistical, not a bound, and it does not cover
 uncertainty in the input paths: they are taken as exact float32 values.
 
+For long paths (thousands of points) and `tol` of 1e-2 to 1e-4 there is a faster approximate solver:
+
+```python
+r = sk.log_pde_kernel(x, y, tol=1e-3)   # r.value, r.log_abs, r.error; r.intervals is 0 where the full solver ran
+```
+It keeps only the increment and Levy area of each interval of many segments (degree-2 log-PDE, see
+`sigkern/logpde.py`), doubles the number of intervals until its error estimate meets `tol`, and hands
+the remaining pairs to `sig_kernel`. It is typically 7-20 times faster on moderate paths of length 4096 to 16384
+in 3 dimensions, and up to 1.7 times slower where most pairs need the full solver: paths with large movements,
+or higher dimensions at tight `tol`. On real data
+it paid off only for long paths scaled so that they stay within a distance of about 0.5 to 1 of their start; see
+`RESEARCH.md`. This error estimate is statistical too; motion that is fast compared
+with the intervals, such as many small loops, is the hardest case for it. Dimensions above 8 always use
+the full solver.
+
 Not implemented: gradients, static kernels other than linear, Gram-matrix helper. The increment
 products take `4 * pairs * L1 * L2` bytes.
 
 - `benchmarks/speed.py`: time against true error, compared with pySigLib (`pip install "pysiglib[cuda]"`).
 - `benchmarks/calibrate.py`: how often the error estimate is wrong.
+- `benchmarks/speed_logpde.py`, `benchmarks/calibrate_logpde.py`: the same for `log_pde_kernel`.

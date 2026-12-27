@@ -201,3 +201,6 @@ def sig_kernel(x, y, **kw):
             gram, _ = _products(x, y, torch.arange(x.shape[0], dtype=torch.int32, device=x.device), low=False)
         return solve_increments(gram, **kw)
     return solve_increments(torch.bmm(x.diff(dim=1), y.diff(dim=1).mT), **kw)
+
+
+from .logpde import LogPDEResult, log_pde_kernel  # noqa: E402  (needs the names above)
