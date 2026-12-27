@@ -112,7 +112,8 @@ adaptive resolution, an error estimate and fallback to `sig_kernel`.
 
 **Real data: `log_pde_kernel` only pays off for long paths at small scale.** `experiments/real_data.py`, six UEA
 sets (worm motion, ECG, spectra, accelerometer, EEG), length 640 to 17984, d = 2 to 7, random pairs. s is
-the median largest distance from the start; one factor per set, like a bandwidth. Speedup at tol 1e-2 / 1e-3:
+the median largest distance from the start; one factor per set, like a bandwidth. Speedup at tol 1e-2 / 1e-3
+(measured before `sig_kernel` was made faster, so now smaller):
 
 | set | length, d | s = 0.5 | s = 1 | s = 2 |
 |---|---|---|---|---|
@@ -153,43 +154,61 @@ linear model (balanced truncation) and run every other path through it, at a cos
 
 **`sig_kernel` against pySigLib 4.3.0** (contains PR #113) on the same six sets, scales 1, 2 and 4, linear
 kernel. `benchmarks/real_vs_pysiglib.py`; 64 pairs, but 16 for StandWalkJump and only 2 for EigenWorms.
-- Both at order 8 in float32: ours is 1.5-1.9x faster, with a median error usually 10-1000x smaller
+- Both at order 8 in float32: ours is 1.8-2.0x faster, with a median error usually 10-1000x smaller
   (AtrialFibrillation at scale 4 is the exception, 9e-5 against 5e-5).
 - Our `tol` mode against the fastest pySigLib setting that suffices on 99 % of pairs, chosen with hindsight
   (pySigLib has no error estimate; float64 allowed). Of 18 set and scale combinations:
 
 | tol | ours faster, or no pySigLib setting suffices | pySigLib faster |
 |---|---|---|
-| 1e-2 | 7 (1.3-18x; none suffices in 2) | 11 (1.9-6x) |
-| 1e-4 | 11 (1.3-11x; none suffices in 3) | 7 (1.3-3.8x, once 15x) |
+| 1e-2 | 7 (3.4-37x; none suffices in 2) | 11 (1.3-3.6x) |
+| 1e-4 | 12 (1.5-21x; none suffices in 3) | 6 (1.4-2.4x, once 10x) |
 
 - The wins come where pySigLib needs float64 or overflows: beyond 2^128 its float32 returns Inf, and at
   EigenWorms scale 4 (|K| up to 2^1226) its float64 fails on one of two pairs as well.
-- Ours left Cricket pairs unsolved at scale 2 (3 of 64) and 4 (6-8 of 61), all flagged. No wrong result was
-  unflagged.
-- The weak side is the cost of `tol` mode, often 2-10x a single order-8 solve that was already accurate.
+- Ours met `tol` on every pair with a reliable reference and flagged none.
+- The weak side is easy input at tol 1e-2: finite differences at order 0-2 or series order 4 already suffice there,
+  while `tol` mode always pays for a second, reversed solve.
 - Not covered: gradients, non-linear static kernels, other GPUs.
 
 **Gram matrices: `sk.sig_gram`**, with symmetry, bounded memory and overflow-free normalisation. Same comparison
 with `--gram`: symmetric 12 x 12 to 24 x 24 matrices, all sets but EigenWorms, scales 1, 2 and 4.
 - On these small sets of long series pySigLib's Gram function is 1.5-8x slower than its own pair function
   called on one triangle. The numbers below let it use the faster of the two.
-- Both at order 8 in float32: ours is 1.8-2.0x faster (2.8-11x against its Gram function).
+- Both at order 8 in float32: ours is 1.8-2.0x faster (2.9-11x against its Gram function).
 - `tol` mode against the best pySigLib setting with hindsight, 15 combinations:
 
 | tol | ours faster, or no pySigLib setting suffices | pySigLib faster |
 |---|---|---|
-| 1e-2 | 5 (6-9x; none suffices in 2) | 10 (up to 6x, once 27x) |
-| 1e-4 | 10 (1.3-13x; none suffices in 4) | 5 (1.2-2.6x) |
+| 1e-2 | 6 (1.2-12x; none suffices in 2) | 9 (1.2-6.6x, once 13x) |
+| 1e-4 | 12 (1.1-20x; none suffices in 4) | 3 (1.1-4.5x) |
 
-- Unsolved entries: Cricket at scale 4 only, 27-31 of 576, all flagged. No wrong entry was unflagged.
-- Starting each chunk at the order where the previous one settled saves 7-15 % on hard synthetic inputs and
-  nothing on easy ones. It needs more than one chunk.
-- Small `max_bytes` costs speed: 137 ms at 2 GiB, 295 ms at 128 MiB (64 paths of length 513).
+- Every entry with a reliable reference met `tol`; none was flagged.
+- Small `max_bytes` costs speed: 137 ms at 2 GiB, 295 ms at 128 MiB (64 paths of length 513), measured before the
+  speedup below.
+
+**Making the solver faster.** Against the previous version on the same sets: pairs 1.06-2.6x faster in `tol` mode,
+Gram matrices 0.8-2.4x (often only 1.0-1.2x), except where it now solves entries it used to give up on (Cricket at
+scale 2 and 4: 0.6-1.1x, but 3-11 of 64 pairs and 27-31 of 576 entries fewer unsolved). What helped:
+- Latency, not arithmetic, limited a wavefront step. Requesting increment products and strip edges 4 steps early cut
+  a step from about 2700-2900 to 1700 cycles at order 8. Results are bit-identical.
+- Predicting the starting order from step sizes and path extents, and running forward and reversed solves at the
+  same time. The predictor was fit on Cricket, AtrialFibrillation, SelfRegulationSCP2, EthanolConcentration and
+  synthetic paths; the two sets not used, StandWalkJump and EigenWorms, gained 1.3-2.4x on pairs.
+- A sharper truncation estimate (extrapolates to the first dropped term). `calibrate.py`: 23 misses, before 28.
+- Double-single at order 16 is about 205 KB of code and apparently overflowed the instruction cache; running one copy
+  of the edge code twice made it 1.5-2.2x faster, bit-identical.
+- Heavy cancellation inside a tile is cured by dividing tiles, not by higher order: one pair is right to 7 digits
+  at order 10 on halved tiles and wrong by orders of magnitude at order 16 on whole ones, both in double-single.
+
+What did not:
+- Several tiles per lane between barriers (2 x 1 to 4 x 4): no faster or slower.
+- Accepting a single forward solve when its own estimates are far below `tol`, to save the reversed one: unsafe.
+  With the truncation estimate at `tol`/10, errors still reached 16x `tol` at order 4 and far more at order 16.
 
 ## Suggested order (not yet decided)
 
-1. Make `tol` mode cheaper with the same guarantee: better first guess of the order, fewer repeat solves.
+1. Make easy input at loose `tol` cheaper with the same guarantee: a check that costs less than a second full solve.
 2. Decide whether small-scale long paths matter enough to continue idea 4. Idea 1 is dropped.
 
 ## Open questions

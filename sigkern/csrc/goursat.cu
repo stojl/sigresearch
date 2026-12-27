@@ -92,7 +92,103 @@ __device__ __forceinline__ void edge_ds(const T* same, const T* opp, const DS* t
     });
 }
 
+// A global load takes about as long as the arithmetic of several tiles, and a wavefront step cannot finish before its
+// slowest lane. So the increment products and the edges from the strip above are requested a group of steps early.
+constexpr int GROUP = 4;     // steps per group; loads issued in one group are used in the next
 constexpr int PUBLISH = 8;   // columns between progress updates
+
+// v[k] by comparisons, so that v can stay in registers.
+template <int I, int E> __device__ __forceinline__ T pick(const T* v, int k) {
+    if constexpr (E - I == 1) return v[I];
+    else { constexpr int M = (I + E) / 2; return k < M ? pick<I, M>(v, k) : pick<M, E>(v, k); }
+}
+
+// Running maxima for the statistics, in units of 2^e and turned into logarithms only when e changes.
+struct Stats {
+    float dabs = -1e30f, drel = -1e30f, big = -1e30f;
+    float tail = 0, terms = 0, rt = 0, rs = 1;               // rt / rs: largest tail / terms so far
+    int e = 0;
+    __device__ __forceinline__ void add(float t, float s, int ae) {
+        if (ae != e) { flush(); e = ae; }
+        tail = fmaxf(tail, t); terms = fmaxf(terms, s);
+        if (!(t * rs <= rt * s)) { rt = t; rs = s; }
+    }
+    __device__ __forceinline__ void flush() {
+        dabs = fmaxf(dabs, log2f(tail + FLT_MIN) + e); big = fmaxf(big, log2f(terms + FLT_MIN) + e);
+        drel = fmaxf(drel, log2f(rt + FLT_MIN) - log2f(rs + FLT_MIN));
+        tail = terms = rt = 0; rs = 1;
+    }
+};
+
+// One tile: a, ae is the bottom edge on entry and the top one on exit; b, be likewise left and right.
+__device__ __forceinline__ void tile(T* a, int& ae, T* b, int& be, T rho, T rho_lo, int row, int c, int rev, Stats& st) {
+    if (ae != be) {                                          // align both edges to the larger exponent
+        const int e = max(ae, be);
+        const T fa = (T)ldexp(1.0f, max(ae - e, -120)), fb = (T)ldexp(1.0f, max(be - e, -120));
+        unroll<0, W>([&]<int n>() { a[n] *= fa; b[n] *= fb; });
+        ae = be = e;
+    }
+    // The products are themselves rounded. Forward and reversed solves share that error, so
+    // their gap would not show it: move the reversed ones by about one ulp, random sign.
+    unsigned h = (unsigned)row * 0x9E3779B1u ^ (unsigned)c * 0x85EBCA77u;
+    h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 13;
+    if (MODE == 1 && rev) {
+        const T u = rho * (T)5.9604644775390625e-8;
+        rho += h & 1 ? u : -u;
+    }
+    T top[W], right[W];
+    if constexpr (MODE == 2) {
+        const DS rho2 = {rho, rho_lo};
+        DS pw[S], tay[S];
+        pw[0] = tay[0] = {1, 0};
+        unroll<1, S>([&]<int n>() { pw[n] = mul(pw[n - 1], rho2); tay[n] = mul(pw[n], inv<n>()); });
+        if constexpr (ORD <= 12) {
+            edge_ds(a, b, tay, pw, top);
+            edge_ds(b, a, tay, pw, right);
+        } else {                                             // two copies would overflow the instruction cache
+            T same[W], opp[W];
+            unroll<0, W>([&]<int n>() { same[n] = a[n]; opp[n] = b[n]; });
+#pragma unroll 1
+            for (int pass = 0; pass < 2; ++pass) {
+                edge_ds(same, opp, tay, pw, right);
+                unroll<0, W>([&]<int n>() { if (pass == 0) top[n] = right[n]; const T x = same[n]; same[n] = opp[n]; opp[n] = x; });
+            }
+        }
+        // On a grid equal to its own reversal both solves would round identically. Move the
+        // reversed one's leading coefficients by about its own rounding error, 2^-47.
+        if (rev) {
+            const T u = (T)7.105427357601002e-15;
+            top[S] += (h & 1 ? u : -u) * top[0];     right[S] += (h & 2 ? u : -u) * right[0];
+            top[S + 1] += (h & 4 ? u : -u) * top[1]; right[S + 1] += (h & 8 ? u : -u) * right[1];
+        }
+    } else {
+        T pw[S], tay[S];
+        pw[0] = tay[0] = 1;
+        unroll<1, S>([&]<int n>() { pw[n] = pw[n - 1] * rho; tay[n] = pw[n] * IF<n>::v; });
+        edge(a, b, tay, pw, top);
+        edge(b, a, tay, pw, right);
+    }
+    const T size = max(max(abs_(top[0]), abs_(right[0])), max(abs_(top[1]), abs_(right[1])));
+    // size of the terms actually summed (not of their possibly cancelling sum)
+    T terms = 0;
+    unroll<0, S>([&]<int n>() { terms = fma_(abs_(top[n]) + abs_(right[n]), IF<n>::v, terms); });
+    // First dropped term, extrapolated from the last three kept, and never above the larger of the last two.
+    const float u0 = (float)((abs_(top[ORD]) + abs_(right[ORD])) * IF<ORD>::v),
+                u1 = (float)((abs_(top[ORD - 1]) + abs_(right[ORD - 1])) * IF<ORD - 1>::v),
+                u2 = (float)((abs_(top[ORD - 2]) + abs_(right[ORD - 2])) * IF<ORD - 2>::v);
+    const float kept = fmaxf(u0, u1), tail = kept * fminf(1.f, kept / (fmaxf(u1, u2) + FLT_MIN));
+    st.add(tail, (float)terms, ae);
+    int sft = 0;
+    if (size > (T)1048576) sft = -ilogb((float)size);
+    else if (size < (T)(1.0 / 1048576) && ae > -1000000) sft = 20;
+    if (sft) {
+        const T f = (T)ldexp(1.0f, sft);
+        unroll<0, W>([&]<int n>() { top[n] *= f; right[n] *= f; });
+        ae -= sft;
+    }
+    unroll<0, W>([&]<int n>() { a[n] = top[n]; b[n] = right[n]; });
+    be = ae;
+}
 
 // stats[strip * npairs + slot] = {log2 max discarded (absolute), log2 max discarded (relative to local size), log2 max sum of |terms|}
 static __global__ void solve(const T* __restrict__ gram, const T* __restrict__ gram_lo, const int* __restrict__ idx, int npairs, int rows, int cols, int dy, int rev,
@@ -105,7 +201,9 @@ static __global__ void solve(const T* __restrict__ gram, const T* __restrict__ g
     const int R = rows << dy, C = cols << dy;
     const T rs = (T)ldexp(1.0, -2 * dy);
     T* const sh = (T*)smem;                                  // [2][W][P], double buffered
-    int* const she = (int*)(sh + 2 * W * P);                 // [2][P]
+    T* const in = sh + 2 * W * P;                            // [2][GROUP][W], edges from the strip above
+    int* const she = (int*)(in + 2 * GROUP * W);             // [2][P]
+    int* const ine = she + 2 * P;                            // [2][GROUP]
     const T* const g = gram + (size_t)pair * rows * cols;
     const T* const gl = gram_lo + (size_t)pair * rows * cols;
     // volatile: written by one block while another reads, so it must not be served from a stale L1 line
@@ -113,106 +211,76 @@ static __global__ void solve(const T* __restrict__ gram, const T* __restrict__ g
     volatile int* const fe = front_e + (size_t)slot * C;
     volatile int* const done = progress + blockIdx.x;        // columns this strip has published
     volatile int* const above = done - npairs;
+    Stats st;
+
+    const int r0 = strip * P, nr = min(P, R - r0), row = r0 + lane;
+    const bool last = r0 + P >= R;                           // nothing below this strip
+    size_t base;                                             // start of this lane's row of products
+    { int gi = min(row, R - 1) >> dy; if (rev) gi = rows - 1 - gi; base = (size_t)gi * cols; }
+    T rho[GROUP], rho_lo[GROUP], next[GROUP], next_lo[GROUP];
+    auto request = [&](int t) {                              // products for steps t .. t + GROUP - 1
+        unroll<0, GROUP>([&]<int k>() {
+            int gj = min(max(t + k - lane, 0), C - 1) >> dy;
+            if (rev) gj = cols - 1 - gj;                     // same kernel, both paths reversed
+            next[k] = g[base + gj];
+            if constexpr (MODE == 2) next_lo[k] = gl[base + gj];
+        });
+    };
+    // Lanes 0 .. GROUP-1 each fetch one of the next GROUP edges from above and later put it in shared memory.
+    T edge_in[W]; int edge_e = 0;
     int ready = 0;
-    float dabs = -1e30f, drel = -1e30f, big = 0.f;
-
-    {
-        const int r0 = strip * P, nr = min(P, R - r0), row = r0 + lane;
-        T b[W]; int be = 0;
-        unroll<0, W>([&]<int n>() { b[n] = n == 0; });
-        for (int t = 0; t < C + nr - 1; ++t) {
-            const int c = t - lane;
-            if (lane < nr && c >= 0 && c < C) {
-                T a[W]; int ae;
-                const int rd = t & 1;
-                if (lane == 0) {
-                    if (r0 == 0) { unroll<0, W>([&]<int n>() { a[n] = n == 0; }); ae = 0; }
-                    else {
-                        while (ready <= c) ready = *above;
-                        __threadfence();
-                        unroll<0, W>([&]<int n>() { a[n] = fr[(size_t)c * W + n]; }); ae = fe[c];
-                    }
-                } else {
-                    unroll<0, W>([&]<int n>() { a[n] = sh[(rd * W + n) * P + lane]; });
-                    ae = she[rd * P + lane];
-                }
-                if (ae != be) {                               // align both edges to the larger exponent
-                    const int e = max(ae, be);
-                    const T fa = (T)ldexp(1.0f, max(ae - e, -120)), fb = (T)ldexp(1.0f, max(be - e, -120));
-                    unroll<0, W>([&]<int n>() { a[n] *= fa; b[n] *= fb; });
-                    ae = be = e;
-                }
-                int gi = row >> dy, gj = c >> dy;
-                if (rev) { gi = rows - 1 - gi; gj = cols - 1 - gj; }   // same kernel, both paths reversed
-                T rho = g[(size_t)gi * cols + gj] * rs;
-                // The products are themselves rounded. Forward and reversed solves share that error, so
-                // their gap would not show it: move the reversed ones by about one ulp, random sign.
-                unsigned h = (unsigned)row * 0x9E3779B1u ^ (unsigned)c * 0x85EBCA77u;
-                h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 13;
-                if (MODE == 1 && rev) {
-                    const T u = rho * (T)5.9604644775390625e-8;
-                    rho += h & 1 ? u : -u;
-                }
-                T top[W], right[W];
-                if constexpr (MODE == 2) {
-                    const DS rho2 = {rho, gl[(size_t)gi * cols + gj] * rs};
-                    DS pw[S], tay[S];
-                    pw[0] = tay[0] = {1, 0};
-                    unroll<1, S>([&]<int n>() { pw[n] = mul(pw[n - 1], rho2); tay[n] = mul(pw[n], inv<n>()); });
-                    edge_ds(a, b, tay, pw, top);
-                    edge_ds(b, a, tay, pw, right);
-                    // On a grid equal to its own reversal both solves would round identically. Move the
-                    // reversed one's leading coefficients by about its own rounding error, 2^-47.
-                    if (rev) {
-                        const T u = (T)7.105427357601002e-15;
-                        top[S] += (h & 1 ? u : -u) * top[0];     right[S] += (h & 2 ? u : -u) * right[0];
-                        top[S + 1] += (h & 4 ? u : -u) * top[1]; right[S + 1] += (h & 8 ? u : -u) * right[1];
-                    }
-                } else {
-                    T pw[S], tay[S];
-                    pw[0] = tay[0] = 1;
-                    unroll<1, S>([&]<int n>() { pw[n] = pw[n - 1] * rho; tay[n] = pw[n] * IF<n>::v; });
-                    edge(a, b, tay, pw, top);
-                    edge(b, a, tay, pw, right);
-                }
-
-                const T size = max(max(abs_(top[0]), abs_(right[0])), max(abs_(top[1]), abs_(right[1])));
-                // size of the terms actually summed (not of their possibly cancelling sum), and of the last two kept
-                T terms = 0;
-                unroll<0, S>([&]<int n>() { terms = fma_(abs_(top[n]) + abs_(right[n]), IF<n>::v, terms); });
-                const T tail = (abs_(top[ORD]) + abs_(right[ORD])) * IF<ORD>::v
-                             + (abs_(top[ORD - 1]) + abs_(right[ORD - 1])) * IF<ORD - 1>::v;
-                const float ls = log2f((float)terms + FLT_MIN), lt = log2f((float)tail + FLT_MIN);
-                drel = max(drel, lt - ls); dabs = max(dabs, lt + ae); big = max(big, ls + ae);
-                int sft = 0;
-                if (size > (T)1048576) sft = -ilogb((float)size);
-                else if (size < (T)(1.0 / 1048576) && ae > -1000000) sft = 20;
-                if (sft) {
-                    const T f = (T)ldexp(1.0f, sft);
-                    unroll<0, W>([&]<int n>() { top[n] *= f; right[n] *= f; });
-                    ae -= sft;
-                }
-                unroll<0, W>([&]<int n>() { b[n] = right[n]; });
-                be = ae;
-                if (lane + 1 < P) {
-                    if (lane + 1 < nr) {
-                        unroll<0, W>([&]<int n>() { sh[((1 - rd) * W + n) * P + lane + 1] = top[n]; });
-                        she[(1 - rd) * P + lane + 1] = ae;
-                    }
-                } else {
-                    unroll<0, W>([&]<int n>() { fr[(size_t)c * W + n] = top[n]; });
-                    fe[c] = ae;
-                    if ((c + 1) % PUBLISH == 0 || c == C - 1) { __threadfence(); *done = c + 1; }
-                }
-                if (row == R - 1 && c == C - 1) { 
-                    // the two routes to the corner differ only by truncation and roundoff
-                    const double u = endpoint(top), v = endpoint(right);
-                    mant[pair] = 0.5 * (u + v); expo[pair] = ae; gap[pair] = 0.5 * fabs(u - v);
-                 }
-            }
-            __syncthreads();
+    auto fetch = [&](int t) {
+        const int c = t + lane;
+        if (r0 && lane < GROUP && c < C) {
+            if (ready <= c) { do ready = *above; while (ready <= c); __threadfence(); }
+            unroll<0, W>([&]<int n>() { edge_in[n] = fr[(size_t)c * W + n]; }); edge_e = fe[c];
         }
+    };
+    auto deliver = [&](int t) {
+        if (r0 && lane < GROUP) {
+            const int half = (t / GROUP) & 1;
+            unroll<0, W>([&]<int n>() { in[(half * GROUP + lane) * W + n] = edge_in[n]; }); ine[half * GROUP + lane] = edge_e;
+        }
+    };
+    request(0); fetch(0); deliver(0);
+    __syncthreads();
+
+    T b[W]; int be = 0;
+    unroll<0, W>([&]<int n>() { b[n] = n == 0; });
+    for (int t = 0; t < C + nr - 1; ++t) {
+        const int c = t - lane, rd = t & 1, k = t % GROUP;
+        if (k == 0) {
+            unroll<0, GROUP>([&]<int i>() { rho[i] = next[i]; if constexpr (MODE == 2) rho_lo[i] = next_lo[i]; });
+            request(t + GROUP); fetch(t + GROUP);
+        }
+        if (lane < nr && c >= 0 && c < C) {
+            T a[W]; int ae;
+            if (lane) { unroll<0, W>([&]<int n>() { a[n] = sh[(rd * W + n) * P + lane]; }); ae = she[rd * P + lane]; }
+            else if (!r0) { unroll<0, W>([&]<int n>() { a[n] = n == 0; }); ae = 0; }
+            else { const int i = t % (2 * GROUP); unroll<0, W>([&]<int n>() { a[n] = in[i * W + n]; }); ae = ine[i]; }
+            const T r = pick<0, GROUP>(rho, k);
+            T l = 0;
+            if constexpr (MODE == 2) l = pick<0, GROUP>(rho_lo, k);
+            tile(a, ae, b, be, r * rs, l * rs, row, c, rev, st);
+            if (lane + 1 < P) {
+                unroll<0, W>([&]<int n>() { sh[((1 - rd) * W + n) * P + lane + 1] = a[n]; });
+                she[(1 - rd) * P + lane + 1] = ae;
+            } else if (!last) {
+                unroll<0, W>([&]<int n>() { fr[(size_t)c * W + n] = a[n]; });
+                fe[c] = ae;
+                if ((c + 1) % PUBLISH == 0 || c == C - 1) { __threadfence(); *done = c + 1; }
+            }
+            if (row == R - 1 && c == C - 1) {
+                // the two routes to the corner differ only by truncation and roundoff
+                const double u = endpoint(a), v = endpoint(b);
+                mant[pair] = 0.5 * (u + v); expo[pair] = ae; gap[pair] = 0.5 * fabs(u - v);
+            }
+        }
+        if (k == GROUP - 1) deliver(t + 1);
+        __syncthreads();
     }
+    st.flush();
+    const float dabs = st.dabs, drel = st.drel, big = st.big;
     float* const red = (float*)smem;                         // block-wide max of the three statistics
     red[lane] = dabs; red[P + lane] = drel; red[2 * P + lane] = big;
     __syncthreads();
@@ -224,11 +292,11 @@ static __global__ void solve(const T* __restrict__ gram, const T* __restrict__ g
 }
 
 extern "C" int CAT(goursat_, REAL, ORD, MODE)(const T* gram, const T* gram_lo, const int* idx, int npairs, int rows, int cols, int dy, int rev, int lanes,
-                                        T* front, int* front_e, int* progress, double* mant, int* expo, double* gap, float* stats) {
-    const int bytes = max((int)(lanes * 2 * (W * sizeof(T) + sizeof(int))), (int)(3 * lanes * sizeof(float)));
+                                        T* front, int* front_e, int* progress, double* mant, int* expo, double* gap, float* stats, cudaStream_t stream) {
+    const int bytes = max((int)(2 * (lanes + GROUP) * (W * sizeof(T) + sizeof(int))), (int)(3 * lanes * sizeof(float)));
     if (cudaFuncSetAttribute(solve, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes)) return cudaGetLastError();
     const int strips = ((rows << dy) + lanes - 1) / lanes;
-    solve<<<npairs * strips, lanes, bytes>>>(gram, gram_lo, idx, npairs, rows, cols, dy, rev, front, front_e, progress, mant, expo, gap, stats);
+    solve<<<npairs * strips, lanes, bytes, stream>>>(gram, gram_lo, idx, npairs, rows, cols, dy, rev, front, front_e, progress, mant, expo, gap, stats);
     return cudaGetLastError();
 }
 
@@ -238,5 +306,5 @@ extern "C" int CAT(max_lanes_, REAL, ORD, MODE)() {
     int dev, smem;
     if (cudaFuncGetAttributes(&a, solve) || cudaGetDevice(&dev)
         || cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev)) return 0;
-    return min(a.maxThreadsPerBlock, smem / (int)(2 * (W * sizeof(T) + sizeof(int))));
+    return min(a.maxThreadsPerBlock, smem / (int)(2 * (W * sizeof(T) + sizeof(int))) - GROUP);
 }

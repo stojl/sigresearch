@@ -38,39 +38,69 @@ class Result(NamedTuple):
         return self.mantissa.abs().log() + self.exponent * math.log(2)
 
 
-def _run(gram, idx, order, dyadic, rev, lanes, mode="plain", lo=None):
-    """Solve pairs `idx` at a fixed order. Returns mantissa, exponent, log2 truncation (global
-    and per tile), log2 roundoff."""
+def _run_all(gram, tasks, lanes, mode="plain", lo=None):
+    """Solve several tasks (idx, order, dyadic, rev), each a set of pairs at one order, at the same time.
+
+    Small batches leave most of the GPU waiting, so tasks run on separate streams. Returns per task: mantissa,
+    exponent, log2 truncation (global and per tile), log2 roundoff.
+    """
     n, rows, cols = gram.shape
-    dev, m = gram.device, idx.numel()
-    name = f"{'float' if gram.dtype == torch.float32 else 'double'}_{order}_{MODES[mode]}"
-    lanes = min(lanes, getattr(_lib, "max_lanes_" + name)() // 32 * 32)
-    fn = getattr(_lib, "goursat_" + name)
-    c = cols << dyadic
-    words = (order + 1) * (1 if mode == "plain" else 2)
-    step = max(1, min(m, (1 << 30) // (c * (words * gram.element_size() + 4))))  # <= 1 GiB
-    front = torch.empty(step * c * words, dtype=gram.dtype, device=dev)
-    front_e = torch.empty(step * c, dtype=torch.int32, device=dev)
-    mant = torch.empty(n, dtype=torch.float64, device=dev)
-    expo = torch.empty(n, dtype=torch.int32, device=dev)
-    gap = torch.empty(n, dtype=torch.float64, device=dev)
-    strips = -(-(rows << dyadic) // lanes)
-    stats = torch.empty(m, 3, dtype=torch.float64, device=dev)
+    dev = gram.device
+    main = torch.cuda.current_stream(dev)
     p = lambda t: ctypes.c_void_p(t.data_ptr())
-    for i in range(0, m, step):
-        part = idx[i:i + step]; k = part.numel()
-        prog = torch.zeros(k * strips, dtype=torch.int32, device=dev)
-        st = torch.empty(strips, k, 3, dtype=torch.float32, device=dev)
-        err = fn(p(gram), p(gram if lo is None else lo), p(part), part.numel(), rows, cols, dyadic, int(rev), lanes,
-                 p(front), p(front_e), p(prog), p(mant), p(expo), p(gap), p(st))
-        if err:
-            raise RuntimeError(f"CUDA error {err}")
-        stats[i:i + step] = st.amax(0).double()
-    j = idx.long()
-    mant, expo, gap = mant[j], expo[j], gap[j]
-    logk = mant.abs().log2() + expo
-    trunc = torch.maximum(torch.maximum(stats[:, 0] - logk, stats[:, 1]), (gap / mant.abs()).log2())
-    return mant, expo, trunc, stats[:, 1], stats[:, 2] - logk + EPS[mode if gram.dtype == torch.float32 else "double"]
+    jobs = []
+    for idx, order, dyadic, rev in tasks:                   # allocate everything on the main stream first
+        m = idx.numel()
+        name = f"{'float' if gram.dtype == torch.float32 else 'double'}_{order}_{MODES[mode]}"
+        width = min(lanes, getattr(_lib, "max_lanes_" + name)() // 32 * 32)
+        c = cols << dyadic
+        words = (order + 1) * (1 if mode == "plain" else 2)
+        step = max(1, min(m, (1 << 30) // len(tasks) // (c * (words * gram.element_size() + 4))))  # <= 1 GiB in all
+        front = torch.empty(step * c * words, dtype=gram.dtype, device=dev)
+        front_e = torch.empty(step * c, dtype=torch.int32, device=dev)
+        mant, gap = (torch.empty(n, dtype=torch.float64, device=dev) for _ in range(2))
+        expo = torch.empty(n, dtype=torch.int32, device=dev)
+        strips = -(-(rows << dyadic) // width)
+        parts = [(part, torch.zeros(part.numel() * strips, dtype=torch.int32, device=dev),
+                  torch.empty(strips, part.numel(), 3, dtype=torch.float32, device=dev)) for part in idx.split(step)]
+        jobs.append((idx, name, dyadic, rev, width, front, front_e, mant, expo, gap, parts))
+    used = []
+    for k, (idx, name, dyadic, rev, width, front, front_e, mant, expo, gap, parts) in enumerate(jobs):
+        stream = main if k == len(jobs) - 1 else _stream(dev, k)
+        if stream is not main:
+            stream.wait_stream(main)
+            used.append(stream)
+        for part, prog, st in parts:
+            err = getattr(_lib, "goursat_" + name)(
+                p(gram), p(gram if lo is None else lo), p(part), part.numel(), rows, cols, dyadic, int(rev), width,
+                p(front), p(front_e), p(prog), p(mant), p(expo), p(gap), p(st), ctypes.c_void_p(stream.cuda_stream))
+            if err:
+                torch.cuda.synchronize(dev)                 # other streams may still use the buffers
+                raise RuntimeError(f"CUDA error {err}")
+    for stream in used:                                      # also makes it safe to free the buffers below
+        main.wait_stream(stream)
+    out = []
+    for idx, name, dyadic, rev, width, front, front_e, mant, expo, gap, parts in jobs:
+        stats = torch.cat([st.amax(0) for _, _, st in parts]).double()
+        j = idx.long()
+        mant, expo, gap = mant[j], expo[j], gap[j]
+        logk = mant.abs().log2() + expo
+        trunc = torch.maximum(torch.maximum(stats[:, 0] - logk, stats[:, 1]), (gap / mant.abs()).log2())
+        out.append((mant, expo, trunc, stats[:, 1], stats[:, 2] - logk + EPS[mode if gram.dtype == torch.float32 else "double"]))
+    return out
+
+
+_streams = {}
+
+
+def _stream(dev, k):
+    if (dev, k) not in _streams:
+        _streams[dev, k] = torch.cuda.Stream(dev)
+    return _streams[dev, k]
+
+
+def _run(gram, idx, order, dyadic, rev, lanes, mode="plain", lo=None):
+    return _run_all(gram, [(idx, order, dyadic, rev)], lanes, mode, lo)[0]
 
 
 def _products(x, y, idx, low=True):
@@ -89,21 +119,37 @@ def _merge(parts):
     return tuple(torch.cat(t) for t in zip(*parts))
 
 
-def _adaptive(run, n, tol, plan, mode, dev):
-    """Refine pairs along `plan` until they meet tol or only roundoff is left. run(idx, order, dyadic, rev)."""
+def _predict_order(x, y, tol):
+    """Series order that pairs of paths will probably need. Only a starting point: wrong guesses cost time, not
+    accuracy. The coefficients on a tile edge grow like powers of (longest step) x (size of the other path)."""
+    step = lambda z: z.diff(dim=1).square().sum(-1).amax(1).sqrt()
+    size = lambda z: (z.amax(1) - z.amin(1)).norm(dim=-1)
+    z = torch.maximum(step(x) * size(y), step(y) * size(x)).double()
+    return 5.5 + 1.2 * (z / .8).clamp(min=1e-9).log2() + (-math.log10(max(tol, 1e-16)) - 2)       # fit on real and synthetic paths
+
+
+def _adaptive(run_all, n, tol, plan, mode, dev, stage):
+    """Refine pairs along `plan`, each from its own `stage`, until they meet tol or refining cannot help.
+
+    run_all(tasks) solves tasks (idx, order, dyadic, rev). Also returns the stage each pair should start from in
+    a more precise mode.
+    """
     eps = EPS[mode]
     idx = torch.arange(n, dtype=torch.int32, device=dev)
     mant = torch.zeros(n, dtype=torch.float64, device=dev)
     expo, used, dy = (torch.zeros(n, dtype=torch.int32, device=dev) for _ in range(3))
     error = torch.full((n,), math.inf, dtype=torch.float64, device=dev)
-    for step, (o, d) in enumerate(plan):
-        m, e, trunc, local, rnd = run(idx, o, d, False)
-        # cheap screen: skip the reversed solve where this order is visibly too low
-        go = (torch.exp2(trunc) <= tol) | (local < eps) | (step == len(plan) - 1)
-        sub = idx[go]
-        if sub.numel():
-            mr, er, *_ = run(sub, PARTNER[o], d, True)
-            m, e, rnd, trunc, local, j = m[go], e[go], rnd[go], trunc[go], local[go], sub.long()
+    stage = stage.clone()
+    while idx.numel():
+        at = stage[idx.long()]
+        groups = [(k, idx[at == k]) for k in at.unique().tolist()]
+        # forward and reversed solves at different orders; their gap shows roundoff and truncation
+        tasks = [(g, order, d, rev) for k, g in groups for o, d in [plan[k]] for order, rev in ((o, False), (PARTNER[o], True))]
+        res = run_all(tasks)
+        left = []
+        for (k, g), (m, e, trunc, local, rnd), (mr, er, *_) in zip(groups, res[::2], res[1::2]):
+            o, d = plan[k]
+            j = g.long()
             mr = torch.ldexp(mr, er - e)
             mean = m if PARTNER[o] < o else 0.5 * (m + mr)
             err = SAFETY[mode] * (m - mr).abs() / mean.abs() + torch.exp2(rnd)
@@ -111,20 +157,23 @@ def _adaptive(run, n, tol, plan, mode, dev):
             t = torch.exp2(trunc)
             err = torch.nan_to_num(torch.where(t > tol, torch.maximum(err, t), err), nan=math.inf)
             better = err < error[j]
-            k = j[better]
-            mant[k], expo[k], error[k] = mean[better], e[better], err[better]
-            used[k], dy[k] = o, d
-            # stop when met, or when truncation is already below working precision on every tile, so
-            # that only roundoff is left and refining cannot help
-            keep = torch.ones(n, dtype=torch.bool, device=dev)
-            keep[j[(err <= tol) | (local < eps)]] = False
-            idx = idx[keep[idx.long()]]
-        if not idx.numel():
-            break
-    return mant, expo, error, used, dy
+            i = j[better]
+            mant[i], expo[i], error[i] = mean[better], e[better], err[better]
+            used[i], dy[i] = o, d
+            # Next stage, two ahead if far off. When truncation is so small that only roundoff is left, a higher order
+            # cannot help: comp hands over to ds, and ds divides the tiles further, which cancels less within a tile.
+            exhausted = (local < eps) | ((t < tol / 100) if mode == "comp" else torch.zeros_like(better))
+            finer = next((i for i, (_, f) in enumerate(plan) if f > d), len(plan))
+            after = (k + 1 + (t > 1e3 * tol).long()).clamp(max=max(k + 1, len(plan) - 1))
+            after = torch.where(exhausted, len(plan) if mode == "comp" else finer, after)
+            more = (err > tol) & (after < len(plan))
+            stage[j[more]] = after[more]
+            left.append(g[more])
+        idx = torch.cat(left)
+    return mant, expo, error, used, dy, stage
 
 
-def solve_increments(gram, *, order=None, dyadic=0, tol=None, precision="comp", lanes=128, max_dyadic=2, products=None, start=0):
+def solve_increments(gram, *, order=None, dyadic=0, tol=None, precision="comp", lanes=128, max_dyadic=2, products=None, start=None):
     """Signature kernels from increment products gram[p,i,j] = <dx_i, dy_j> on the GPU.
 
     order: one solve at a fixed order and `precision`. `error` then only reflects local truncation and
@@ -134,7 +183,7 @@ def solve_increments(gram, *, order=None, dyadic=0, tol=None, precision="comp", 
         re-solved at higher order, then on subdivided tiles, and finally all of that in double-single.
         Anything still unresolved is returned with `error > tol`.
     precision: "comp" (float32 with compensated updates) or "ds" (double-single, about 48 bits).
-    start: lowest order tried in adaptive mode. Only affects speed: raise it when lower ones are known to fail.
+    start: tensor (pairs,), order to try first in adaptive mode (rounded to one available). Only affects speed.
     products: callable idx -> (hi, lo) giving more precise products for "ds". Without it `gram` is
         taken as exact, and rounding already present in it is not visible in `error`.
     """
@@ -158,7 +207,7 @@ def solve_increments(gram, *, order=None, dyadic=0, tol=None, precision="comp", 
     def in_ds(idx, f):
         def one(part):
             hi, lo = products(part)
-            return f(lambda i, o, d, rev: _run(hi, i, o, d, rev, lanes, "ds", lo), part.numel())
+            return f(lambda tasks: _run_all(hi, tasks, lanes, "ds", lo), part)
         return _merge([one(part) for part in chunks(idx)])
 
     with torch.cuda.device(dev):
@@ -168,22 +217,24 @@ def solve_increments(gram, *, order=None, dyadic=0, tol=None, precision="comp", 
             elif precision == "comp":
                 m, e, trunc, _, rnd = _run(gram, everything, order, dyadic, False, lanes, "comp")
             else:
-                m, e, trunc, _, rnd = in_ds(everything, lambda run, k: run(
-                    torch.arange(k, dtype=torch.int32, device=dev), order, dyadic, False))
+                m, e, trunc, _, rnd = in_ds(everything, lambda run_all, part: run_all(
+                    [(torch.arange(part.numel(), dtype=torch.int32, device=dev), order, dyadic, False)])[0])
             return Result(m, e, torch.exp2(trunc) + torch.exp2(rnd),
                           torch.full_like(everything, order), torch.full_like(everything, dyadic),
                           torch.full_like(everything, precision == "ds", dtype=torch.bool))
-        plan = [(o, 0) for o in ORDERS[gram.dtype] if o >= min(start, 16)] + [(16, d) for d in range(1, max_dyadic + 1)]
+        plan = [(o, 0) for o in ORDERS[gram.dtype]] + [(16, d) for d in range(1, max_dyadic + 1)]
+        # same length, so that a stage of one is a stage of the other
+        plan_ds = plan[:5] + [(10, 1)] + plan[6:] if max_dyadic else plan
+        orders = torch.tensor([o - 1. for o in ORDERS[gram.dtype][1:]], dtype=torch.float64, device=dev)
+        stage = torch.zeros(n, dtype=torch.int64, device=dev) if start is None else torch.bucketize(start.double().contiguous(), orders)
         ds = torch.zeros(n, dtype=torch.bool, device=dev)
         if precision == "comp":
-            out = _adaptive(lambda i, o, d, rev: _run(gram, i, o, d, rev, lanes, "comp"), n, tol, plan, "comp", dev)
+            *out, stage = _adaptive(lambda tasks: _run_all(gram, tasks, lanes, "comp"), n, tol, plan, "comp", dev, stage)
             todo = everything[out[2] > tol]
         else:
-            out, todo = tuple(torch.zeros(n, dtype=t, device=dev) for t in (torch.float64, torch.int32, torch.float64, torch.int32, torch.int32)), everything
+            out, todo = [torch.zeros(n, dtype=t, device=dev) for t in (torch.float64, torch.int32, torch.float64, torch.int32, torch.int32)], everything
         if todo.numel():
-            # pairs that get here cancel heavily, so the lowest orders would only waste solves
-            fine = [(o, d) for o, d in plan if o in (8, 12, 16)]      # never empty: plan ends at order 16
-            new = in_ds(todo, lambda run, k: _adaptive(run, k, tol, fine, "ds", dev))
+            new = in_ds(todo, lambda run_all, part: _adaptive(run_all, part.numel(), tol, plan_ds, "ds", dev, stage[part.long()])[:-1])
             j = todo.long()
             for t, v in zip(out, new):
                 t[j] = v
@@ -198,6 +249,8 @@ def sig_kernel(x, y, **kw):
     if x.dtype == torch.float32 and x.numel() and y.numel() and min(x.shape[1], y.shape[1]) > 1:
         x, y = x.contiguous(), y.contiguous()
         kw.setdefault("products", lambda idx: _products(x, y, idx))
+        if kw.get("tol") is not None:
+            kw.setdefault("start", _predict_order(x, y, kw["tol"]))
         with torch.cuda.device(x.device):
             gram, _ = _products(x, y, torch.arange(x.shape[0], dtype=torch.int32, device=x.device), low=False)
         return solve_increments(gram, **kw)
@@ -225,12 +278,7 @@ def sig_gram(x, y=None, *, order=None, tol=None, normalize=False, max_bytes=2 <<
     chunk = min(1 << 20, max(1, max_bytes // (x.element_size() * x.shape[1] * y.shape[1])))
     kw.update(order=order, tol=tol)
 
-    parts, hint = [], {}
-    for a, b in zip(i.split(chunk), j.split(chunk)):
-        parts.append(sig_kernel(x[a], y[b], **kw, **hint))
-        if tol is not None and a.numel() >= 32:
-            # Start the next chunk at the order below which few pairs of this one were settled.
-            hint = {"start": int(parts[-1].order.kthvalue(max(1, a.numel() // 10)).values)}
+    parts = [sig_kernel(x[a], y[b], **kw) for a, b in zip(i.split(chunk), j.split(chunk))]
     r = Result(*_merge(parts))
     if same:
         def full(v):

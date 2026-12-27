@@ -34,8 +34,8 @@ def test_symmetric_gram(max_bytes):
     assert torch.linalg.eigvalsh(r.value).min() > -1e-4 * r.value.diagonal().max()
 
 
-def test_learned_start_keeps_the_guarantee():
-    """Easy pairs first, hard ones later, and the reverse: the starting order must not harm either."""
+def test_mixed_difficulty():
+    """Easy pairs first, hard ones later, and the reverse."""
     x = torch.cat([paths(16, 80, .3, 3), paths(16, 80, 6., 4)]); ref = sk.sig_gram(x.double(), order=20, dyadic=1)
     for z, t in ((x, ref), (x.flip(0), sk.Result(*(v.flip(0, 1) for v in ref)))):
         r = sk.sig_gram(z, tol=1e-4, max_bytes=40 * 4 * 80 * 80)
@@ -64,3 +64,9 @@ def test_bad_arguments():
     for bad in (lambda: sk.sig_gram(x, x[..., :2], order=8), lambda: sk.sig_gram(x[0], order=8), lambda: sk.sig_gram(x), lambda: sk.sig_gram(x[:0], order=8)):
         with pytest.raises(ValueError):
             bad()
+
+
+def test_zero_tolerance_flags_everything():
+    x = torch.randn(3, 20, 2, device="cuda").cumsum(1) / 10
+    r = sk.sig_gram(x, tol=0.)
+    assert (r.error > 0).all() and r.value.isfinite().all()
