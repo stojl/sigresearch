@@ -124,7 +124,7 @@ def _adaptive(run, n, tol, plan, mode, dev):
     return mant, expo, error, used, dy
 
 
-def solve_increments(gram, *, order=None, dyadic=0, tol=None, precision="comp", lanes=128, max_dyadic=2, products=None):
+def solve_increments(gram, *, order=None, dyadic=0, tol=None, precision="comp", lanes=128, max_dyadic=2, products=None, start=0):
     """Signature kernels from increment products gram[p,i,j] = <dx_i, dy_j> on the GPU.
 
     order: one solve at a fixed order and `precision`. `error` then only reflects local truncation and
@@ -134,6 +134,7 @@ def solve_increments(gram, *, order=None, dyadic=0, tol=None, precision="comp", 
         re-solved at higher order, then on subdivided tiles, and finally all of that in double-single.
         Anything still unresolved is returned with `error > tol`.
     precision: "comp" (float32 with compensated updates) or "ds" (double-single, about 48 bits).
+    start: lowest order tried in adaptive mode. Only affects speed: raise it when lower ones are known to fail.
     products: callable idx -> (hi, lo) giving more precise products for "ds". Without it `gram` is
         taken as exact, and rounding already present in it is not visible in `error`.
     """
@@ -172,7 +173,7 @@ def solve_increments(gram, *, order=None, dyadic=0, tol=None, precision="comp", 
             return Result(m, e, torch.exp2(trunc) + torch.exp2(rnd),
                           torch.full_like(everything, order), torch.full_like(everything, dyadic),
                           torch.full_like(everything, precision == "ds", dtype=torch.bool))
-        plan = [(o, 0) for o in ORDERS[gram.dtype]] + [(16, d) for d in range(1, max_dyadic + 1)]
+        plan = [(o, 0) for o in ORDERS[gram.dtype] if o >= min(start, 16)] + [(16, d) for d in range(1, max_dyadic + 1)]
         ds = torch.zeros(n, dtype=torch.bool, device=dev)
         if precision == "comp":
             out = _adaptive(lambda i, o, d, rev: _run(gram, i, o, d, rev, lanes, "comp"), n, tol, plan, "comp", dev)
@@ -181,7 +182,7 @@ def solve_increments(gram, *, order=None, dyadic=0, tol=None, precision="comp", 
             out, todo = tuple(torch.zeros(n, dtype=t, device=dev) for t in (torch.float64, torch.int32, torch.float64, torch.int32, torch.int32)), everything
         if todo.numel():
             # pairs that get here cancel heavily, so the lowest orders would only waste solves
-            fine = [(o, d) for o, d in plan if o in (8, 12, 16)]
+            fine = [(o, d) for o, d in plan if o in (8, 12, 16)]      # never empty: plan ends at order 16
             new = in_ds(todo, lambda run, k: _adaptive(run, k, tol, fine, "ds", dev))
             j = todo.long()
             for t, v in zip(out, new):
@@ -201,6 +202,57 @@ def sig_kernel(x, y, **kw):
             gram, _ = _products(x, y, torch.arange(x.shape[0], dtype=torch.int32, device=x.device), low=False)
         return solve_increments(gram, **kw)
     return solve_increments(torch.bmm(x.diff(dim=1), y.diff(dim=1).mT), **kw)
+
+
+def sig_gram(x, y=None, *, order=None, tol=None, normalize=False, max_bytes=2 << 30, **kw):
+    """Gram matrix of signature kernels: x (n, L1, d) against y (m, L2, d), or against itself if y is None.
+
+    Returns a Result whose fields have shape (n, m). With y=None only one triangle is solved. `order`, `tol` and
+    the other options are those of `sig_kernel`; with `tol`, every entry has its own error estimate.
+    normalize: return K(x,y) / sqrt(K(x,x) K(y,y)), formed from mantissas and exponents, so that it is
+        finite even where the kernels themselves exceed the floating-point range.
+    max_bytes: bound on the increment products held at once; sets how many pairs are solved together.
+    """
+    same = y is None
+    y = x if same else y
+    if x.dim() != 3 or y.dim() != 3 or 0 in x.shape or 0 in y.shape or x.shape[2] != y.shape[2]:
+        raise ValueError("x and y must be non-empty (paths, length, d) with equal d")
+    n, m, dev = len(x), len(y), x.device
+    if same:
+        i, j = torch.triu_indices(n, n, device=dev)
+    else:
+        i, j = (t.flatten() for t in torch.meshgrid(torch.arange(n, device=dev), torch.arange(m, device=dev), indexing="ij"))
+    chunk = min(1 << 20, max(1, max_bytes // (x.element_size() * x.shape[1] * y.shape[1])))
+    kw.update(order=order, tol=tol)
+
+    parts, hint = [], {}
+    for a, b in zip(i.split(chunk), j.split(chunk)):
+        parts.append(sig_kernel(x[a], y[b], **kw, **hint))
+        if tol is not None and a.numel() >= 32:
+            # Start the next chunk at the order below which few pairs of this one were settled.
+            hint = {"start": int(parts[-1].order.kthvalue(max(1, a.numel() // 10)).values)}
+    r = Result(*_merge(parts))
+    if same:
+        def full(v):
+            out = torch.empty(n, n, dtype=v.dtype, device=dev)
+            out[i, j] = v; out[j, i] = v
+            return out
+        r = Result(*(full(v) for v in r))
+    else:
+        r = Result(*(v.view(n, m) for v in r))
+    if not normalize:
+        return r
+
+    def self_kernels(z):
+        k, c = torch.arange(len(z), device=dev), max(1, max_bytes // (z.element_size() * z.shape[1] ** 2))
+        return Result(*_merge([sig_kernel(z[a], z[a], **kw) for a in k.split(c)]))
+    p = q = Result(*(v.diagonal() for v in r)) if same else None
+    if not same:
+        p, q = self_kernels(x), self_kernels(y)
+    twice = 2 * r.exponent - p.exponent[:, None] - q.exponent
+    e = twice.div(2, rounding_mode="floor")
+    mant = r.mantissa / (p.mantissa[:, None] * q.mantissa).sqrt() * torch.where(twice % 2 == 1, math.sqrt(2), 1.)
+    return r._replace(mantissa=mant, exponent=e, error=r.error + .5 * (p.error[:, None] + q.error))
 
 
 from .logpde import LogPDEResult, log_pde_kernel  # noqa: E402  (needs the names above)

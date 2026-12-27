@@ -11,6 +11,8 @@ import sigkern as sk
 r = sk.sig_kernel(x, y, tol=1e-4)   # x: (pairs, L1, d), y: (pairs, L2, d), CUDA float32
 r.value, r.log_abs, r.error         # check r.error: unresolved pairs have error > tol
 r = sk.sig_kernel(x, y, order=8)    # one fixed-order solve: faster, weaker error estimate
+r = sk.sig_gram(x, y, tol=1e-4)     # Gram matrix, x: (n, L1, d), y: (m, L2, d); omit y for x against itself
+r = sk.sig_gram(x, tol=1e-4, normalize=True)   # K(x,y) / sqrt(K(x,x) K(y,y)), finite even if K overflows
 ```
 
 The Goursat PDE is solved tile by tile with truncated power series on the tile edges; the scheme and
@@ -41,9 +43,10 @@ it paid off only for long paths scaled so that they stay within a distance of ab
 with the intervals, such as many small loops, is the hardest case for it. Dimensions above 8 always use
 the full solver.
 
-Not implemented: gradients, static kernels other than linear, Gram-matrix helper. The increment
-products take `4 * pairs * L1 * L2` bytes.
+Not implemented: gradients, static kernels other than linear. The increment products take
+`4 * pairs * L1 * L2` bytes; `sig_gram` splits its pairs to stay below `max_bytes`, `sig_kernel` does not.
 
 - `benchmarks/speed.py`: time against true error, compared with pySigLib (`pip install "pysiglib[cuda]"`).
 - `benchmarks/calibrate.py`: how often the error estimate is wrong.
+- `benchmarks/real_vs_pysiglib.py`: comparison on real series, for pairs and (`--gram`) Gram matrices.
 - `benchmarks/speed_logpde.py`, `benchmarks/calibrate_logpde.py`: the same for `log_pde_kernel`.

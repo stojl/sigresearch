@@ -39,7 +39,7 @@ authors' own; no independent replication was found.
   solver: overflow on un-normalised data [9], and Inf/NaN when path differences are large, worse with
   the linear static kernel than with RBF [10].
 
-No verified float32 accuracy comparison between libraries was found.
+No verified float32 accuracy comparison between libraries was found; see *Results* for ours.
 
 ## Ideas to try
 
@@ -151,16 +151,50 @@ linear model (balanced truncation) and run every other path through it, at a cos
 - Only worth it for one path against thousands. First step would be faster compression, e.g. building the
   model from GPU kernel values (Ho-Kalman, untested), scored on unseen paths.
 
+**`sig_kernel` against pySigLib 4.3.0** (contains PR #113) on the same six sets, scales 1, 2 and 4, linear
+kernel. `benchmarks/real_vs_pysiglib.py`; 64 pairs, but 16 for StandWalkJump and only 2 for EigenWorms.
+- Both at order 8 in float32: ours is 1.5-1.9x faster, with a median error usually 10-1000x smaller
+  (AtrialFibrillation at scale 4 is the exception, 9e-5 against 5e-5).
+- Our `tol` mode against the fastest pySigLib setting that suffices on 99 % of pairs, chosen with hindsight
+  (pySigLib has no error estimate; float64 allowed). Of 18 set and scale combinations:
+
+| tol | ours faster, or no pySigLib setting suffices | pySigLib faster |
+|---|---|---|
+| 1e-2 | 7 (1.3-18x; none suffices in 2) | 11 (1.9-6x) |
+| 1e-4 | 11 (1.3-11x; none suffices in 3) | 7 (1.3-3.8x, once 15x) |
+
+- The wins come where pySigLib needs float64 or overflows: beyond 2^128 its float32 returns Inf, and at
+  EigenWorms scale 4 (|K| up to 2^1226) its float64 fails on one of two pairs as well.
+- Ours left Cricket pairs unsolved at scale 2 (3 of 64) and 4 (6-8 of 61), all flagged. No wrong result was
+  unflagged.
+- The weak side is the cost of `tol` mode, often 2-10x a single order-8 solve that was already accurate.
+- Not covered: gradients, non-linear static kernels, other GPUs.
+
+**Gram matrices: `sk.sig_gram`**, with symmetry, bounded memory and overflow-free normalisation. Same comparison
+with `--gram`: symmetric 12 x 12 to 24 x 24 matrices, all sets but EigenWorms, scales 1, 2 and 4.
+- On these small sets of long series pySigLib's Gram function is 1.5-8x slower than its own pair function
+  called on one triangle. The numbers below let it use the faster of the two.
+- Both at order 8 in float32: ours is 1.8-2.0x faster (2.8-11x against its Gram function).
+- `tol` mode against the best pySigLib setting with hindsight, 15 combinations:
+
+| tol | ours faster, or no pySigLib setting suffices | pySigLib faster |
+|---|---|---|
+| 1e-2 | 5 (6-9x; none suffices in 2) | 10 (up to 6x, once 27x) |
+| 1e-4 | 10 (1.3-13x; none suffices in 4) | 5 (1.2-2.6x) |
+
+- Unsolved entries: Cricket at scale 4 only, 27-31 of 576, all flagged. No wrong entry was unflagged.
+- Starting each chunk at the order where the previous one settled saves 7-15 % on hard synthetic inputs and
+  nothing on easy ones. It needs more than one chunk.
+- Small `max_bytes` costs speed: 137 ms at 2 GiB, 295 ms at 128 MiB (64 paths of length 513).
+
 ## Suggested order (not yet decided)
 
-1. Rerun `benchmarks/speed.py` against a pySigLib build that includes PR #113, which may need building
-   from source. This shows whether speed or robustness is the weaker side.
+1. Make `tol` mode cheaper with the same guarantee: better first guess of the order, fewer repeat solves.
 2. Decide whether small-scale long paths matter enough to continue idea 4. Idea 1 is dropped.
 
 ## Open questions
 
-- Time against true error of `sigkern`, current pySigLib, polysigkernel and PowerSig, all in float32 on
-  the same GPU.
+- Time against true error of polysigkernel and PowerSig in float32, next to `sigkern` and pySigLib.
 - Best float32 treatment of large rho: order, subdivision, rescaling, or another local basis.
 - Whether the *untruncated* kernel has a low-rank or random-feature approximation with error control.
 
