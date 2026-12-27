@@ -1,0 +1,139 @@
+# Research notes: faster, more robust, more accurate signature kernels on the GPU
+
+Literature search of 2026-12-27, read against the solver on `gpu-signature-kernel` (3a1dad0).
+Ideas 1 and 4 were tested the same day, see *Results*; the rest is unmeasured on `sigkern`. Target is GPU float32; float64 is a reference only.
+
+## Conclusion
+
+No published method was found that clearly beats the current approach for accuracy. The closest work
+propagates power series tile by tile, which `sigkern` already does. The open ground is float32
+behaviour, memory, and long oscillatory paths.
+
+## What the literature says
+
+Unless marked *unchecked*, claims passed a three-vote check against their source. Benchmarks are the
+authors' own; no independent replication was found.
+
+- **Series methods.** Cass, Piatti and Pei [1] report about 5e-16 % error on short 2-D Brownian paths,
+  against about 7e-6 % for finite differences at refinement 15. The accuracies imply float64. Low order
+  is not enough: at length 200, order 2 gives 37.7 % against 0.155 % for finite differences.
+- **PowerSig [2]** is the same tile map with solver memory linear in length. It names large increment
+  products (rho) as a stability limit. Accuracy matches polysigkernel, the code for [1].
+- **pySigLib** is the main baseline. PR #113 [3], merged 2026-12-18, rewrote its CUDA solver: 1.40x to
+  4.99x faster forward and 1.40x to 9.16x backward in float32 than its previous version (RTX 4060
+  Laptop). It also evaluates linear, scaled linear and RBF static kernels inside the solver for low
+  dyadic order and small dimension.
+- **Gradients.** pySigLib [4] differentiates the discrete solver in one backward grid pass, which is
+  exact for the discretised kernel. It says adjoint-PDE gradients differ significantly for short paths
+  or low dyadic order.
+- **Memory.** KSig [5] keeps three anti-diagonals of the solution but stores the full static-kernel
+  tensor. Its full-rank methods run out of memory near length 1000 on a 40 GB A100. sigkerax [6]
+  computes static-kernel values diagonal by diagonal.
+- **Truncated or approximate kernels** are a separate track, since they compute a different object.
+  Random signature features [7] are linear in length and unbiased for the *truncated* kernel; average
+  UEA accuracy was 0.740 against 0.756 for the full-rank kernel.
+- **Log-PDE** [8] (*unchecked*) feeds log-signatures of longer intervals into a larger PDE system, for
+  higher order in the partition size on rough paths. The discretisation is not proven to keep that
+  rate, and the tests are 2-D only.
+- **Instability in practice** (*unchecked*). Two application papers report trouble with the Goursat
+  solver: overflow on un-normalised data [9], and Inf/NaN when path differences are large, worse with
+  the linear static kernel than with RBF [10].
+
+No verified float32 accuracy comparison between libraries was found.
+
+## Ideas to try
+
+All four are our own inferences. 1 and 4 have since been tested, 2 and 3 have not.
+
+1. **Local refinement.** Choose order and subdivision per region from the tail estimate each tile
+   already computes. Today they are fixed over a whole pair, so one hard region re-solves everything.
+   - Gain: speed, and float32 robustness on hard inputs.
+   - Risk: uneven work is harder to schedule on a GPU.
+   - Check first: how unevenly the tail estimate is spread over tiles on hard inputs. If it is nearly
+     uniform, this is not worth building.
+2. **Increment products inside the solver.** Removes the `4 * pairs * L1 * L2` byte array. Not new:
+   sigkerax and pySigLib do versions of it.
+   - Gain: longer paths fit.
+   - Risk: cost grows with path dimension, and reversed and refined solves recompute the products.
+3. **Gradients through the tile maps**, checkpointing tile edges.
+   - Gain: a missing feature, with memory that can stay well below quadratic.
+   - Risk: float32 accuracy of the backward pass is unknown. [4] does this for finite differences only.
+4. **Series tiles combined with log-PDE.** Summarise many segments by their log-signature.
+   - Gain: much shorter grids for oscillatory paths. The most novel of the four.
+   - Risk: it approximates the piecewise-linear kernel, state grows with path dimension (2d+1 at
+     degree 2), and we know of no series version of the coupled system.
+
+## Results (2026-12-27, RTX 5080, scripts in `experiments/`)
+
+**Idea 1, local refinement: not worth building.** `local_refinement.py`, length 256, d = 3, 13 inputs
+including heavy tails, volatility bursts and single jumps.
+- The tail is concentrated, but matched on true truncation error, one order per tile is only 1.5x
+  cheaper than the best uniform order with perfect scheduling (at most 3.5x), and 1.13x with 128
+  lanes in lockstep. This is a cost model with measured time per tile, not a GPU implementation.
+- At tol 1e-6 roundoff is the limit: nearly all pairs go to `ds`, and a first-order model puts 23-84 %
+  of tiles in need of it, so local `ds` would not help either. At 1e-4 that share is 0-10 %, untested.
+- Side finding: a `tol` run takes 1.4-2.1x the time of the forward and reversed solves at its final
+  order. A better first guess of the order could recover part of that more simply.
+
+**Idea 4, series tiles for the degree-2 log-PDE: works, worth continuing.** `log_pde.py` (equations,
+check against the tensor algebra), `log_pde.cu` (float32 prototype), `log_pde_speed.py`. Length 2048,
+64 pairs, M segments per interval, median relative error against the full piecewise-linear kernel,
+speedup over the full solve at order 4:
+
+| input | M=8, d=3: 9x | M=16, d=3: 18x | M=8, d=8: 1.9x | M=16, d=8: 4.3x |
+|---|---|---|---|---|
+| Brownian, scale 1 | 5e-5 | 8e-5 | 1e-5 | 3e-5 |
+| Brownian, scale 3 | 2e-2 | 5e-2 | 8e-3 | 2e-2 |
+| fast loops, scale 1 | 2e-6 | 1e-5 | - | - |
+| fast loops, scale 3 | 5e-3 | 4e-2 | 2e-3 | 3e-2 |
+
+- Merging segments without areas is 80 to 25000 times less accurate at scale 1 and M=8.
+- Limits: poor accuracy at large scale, cost grows with d, no exponent handling (overflows), no error
+  estimate. Only synthetic paths, and only d = 3 and 8.
+- Next: choose M from the gap between M and 2M, add exponents, and test on real data.
+
+**Compressing one fixed path: plausible, not built.** The proposal is to reduce a fixed `y` once to a small
+linear model (balanced truncation) and run every other path through it, at a cost linear in length.
+`reduced_model.py` computes the smallest model size that could work, from the singular values of
+`K(x*w, y)` over prefixes `x` and suffixes `w`. Median over 4 paths `y` of 256 segments, RMS error:
+
+| input, scale 3 | size for 1 % | size for 0.1 % |
+|---|---|---|
+| Brownian, d = 3 / d = 8 | 11 / 15 | 20 / 37 |
+| fast loops, d = 3 / d = 8 | 9 / 10 | 13 / 17 |
+
+- These are lower bounds, fitted and scored on the same short synthetic paths.
+- At scale 6 the RMS is dominated by the largest kernels: at size 30 the median relative error is still
+  5-10 % (Brownian) and 8-20 % (loops).
+- Time per pair at length 16384, d = 3, extrapolated from shorter runs: full grid 9 ms, idea 4 0.5-1 ms,
+  size-30 model 0.12 ms in batches of 16384 but 1.7 ms in batches of 1024 (plain torch loop).
+- The CPU prototype of the proposal reports 2-46 s of compression per path. That needs about 200 to 5000
+  comparisons to break even with the full grid here, and several thousand or more against idea 4.
+- Only worth it for one path against thousands. First step would be faster compression, e.g. building the
+  model from GPU kernel values (Ho-Kalman, untested), scored on unseen paths.
+
+## Suggested order (not yet decided)
+
+1. Rerun `benchmarks/speed.py` against a pySigLib build that includes PR #113, which may need building
+   from source. This shows whether speed or robustness is the weaker side.
+2. Continue idea 4 as listed under *Results*. Idea 1 is dropped.
+
+## Open questions
+
+- Time against true error of `sigkern`, current pySigLib, polysigkernel and PowerSig, all in float32 on
+  the same GPU.
+- Best float32 treatment of large rho: order, subdivision, rescaling, or another local basis.
+- Whether the *untruncated* kernel has a low-rank or random-feature approximation with error control.
+
+## Sources
+
+1. Cass, Piatti, Pei: https://arxiv.org/abs/2502.08470
+2. PowerSig: https://arxiv.org/abs/2502.20392
+3. pySigLib PR #113: https://github.com/daniil-shmelev/pySigLib/pull/113
+4. pySigLib paper (timings are v0.2.0, before PR #113): https://arxiv.org/abs/2509.10613
+5. KSig guide: https://arxiv.org/abs/2501.07145
+6. sigkerax: https://github.com/crispitagorico/sigkerax
+7. Random Fourier Signature Features: https://arxiv.org/abs/2311.12214
+8. Lemercier, Lyons, Salvi, log-PDE methods: https://arxiv.org/abs/2404.02926
+9. GPU signature-kernel MMD library, FP64 only: https://arxiv.org/abs/2602.10182
+10. Application on gridded latitude/longitude data: https://arxiv.org/abs/2510.19110
